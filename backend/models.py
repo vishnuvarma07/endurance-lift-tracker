@@ -95,6 +95,20 @@ class Sets(Base):
     reps = Column(Integer, nullable=False)
 
 
+class WorkoutSubmission(Base):
+    """Remembers which client request created each workout.
+
+    The browser sends a unique request_id with every finished workout. The
+    composite primary key lets the database refuse to save the same ID twice for
+    one user, so a retried request can't create a duplicate workout.
+    """
+    __tablename__ = "workout_submissions"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    request_id = Column(String(36), primary_key=True)
+    workout_id = Column(Integer, ForeignKey("workouts.id"), nullable=False)
+
+
 class ExerciseNote(Base):
     """Free-text notes for an exercise. Each exercise has at most one note."""
     __tablename__ = "exercise_notes"

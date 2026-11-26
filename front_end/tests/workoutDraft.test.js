@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { emptyWorkoutDraft, readWorkoutDraft, workoutDraftKey } from '../src/workoutDraft.js';
+import { createSubmissionId, emptyWorkoutDraft, readWorkoutDraft, workoutDraftKey } from '../src/workoutDraft.js';
 const token = sub => `header.${btoa(JSON.stringify({ sub }))}.signature`;
 test('drafts are isolated by user and training day, without storing tokens in keys', () => {
     const key = workoutDraftKey(token('1'), 2, 3);
@@ -12,7 +12,7 @@ test('drafts are isolated by user and training day, without storing tokens in ke
 });
 test('reload restores partial entries, zero weight, extra set rows and exercise fields', () => {
     const draft = { setData: { 9: { 1: { weight: '0', reps: '' }, 3: { weight: '150', reps: '8' } } },
-        setCounts: { 9: 3 }, newExerciseName: 'Bench', targetSets: 2 };
+        setCounts: { 9: 3 }, newExerciseName: 'Bench', targetSets: 2, submissionId: createSubmissionId() };
     const storage = { getItem: () => JSON.stringify(draft) };
     assert.deepEqual(readWorkoutDraft(storage, 'key'), draft);
 });
@@ -21,4 +21,9 @@ test('missing, malformed and unavailable storage fall back to a blank workout', 
         assert.deepEqual(readWorkoutDraft({ getItem: () => value }, 'key'), emptyWorkoutDraft());
     }
     assert.deepEqual(readWorkoutDraft({ getItem: () => { throw new Error('blocked'); } }, 'key'), emptyWorkoutDraft());
+});
+test('submission ids are unique version 4 UUIDs', () => {
+    const id = createSubmissionId();
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notEqual(id, createSubmissionId());
 });

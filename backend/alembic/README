@@ -1,0 +1,8 @@
+Database migrations. Run these from the backend/ directory.
+
+Apply all pending migrations (do this after pulling, and on every deploy):
+    alembic upgrade head
+
+After changing models.py, draft a migration, then read and edit it before applying:
+    alembic revision --autogenerate -m "describe the change"
+    alembic upgrade head

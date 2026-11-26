@@ -1,7 +1,21 @@
 // Helpers for saving an unfinished workout in localStorage.
 
-// Shape of a blank draft: entered weights/reps, per-exercise set counts, and the add-exercise form.
-export const emptyWorkoutDraft = () => ({ setData: {}, setCounts: {}, newExerciseName: "", targetSets: "" });
+// Shape of a blank draft: entered weights/reps, per-exercise set counts, the add-exercise form,
+// and the ID of a save that hasn't been confirmed yet.
+export const emptyWorkoutDraft = () => ({ setData: {}, setCounts: {}, newExerciseName: "", targetSets: "", submissionId: "" });
+
+/**
+ * Random version 4 UUID that identifies one workout save. Built on
+ * getRandomValues because crypto.randomUUID is missing on non-HTTPS pages,
+ * such as testing on a phone over the local network.
+ */
+export function createSubmissionId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /**
  * Build the localStorage key for a draft: one slot per user, split, and day.
@@ -32,7 +46,8 @@ export function readWorkoutDraft(storage, key) {
             setData: value.setData && typeof value.setData === 'object' && !Array.isArray(value.setData) ? value.setData : {},
             setCounts: Object.fromEntries(Object.entries(value.setCounts ?? {}).filter(([, count]) => Number.isInteger(count) && count > 0)),
             newExerciseName: typeof value.newExerciseName === 'string' ? value.newExerciseName : '',
-            targetSets: typeof value.targetSets === 'number' || typeof value.targetSets === 'string' ? value.targetSets : ''
+            targetSets: typeof value.targetSets === 'number' || typeof value.targetSets === 'string' ? value.targetSets : '',
+            submissionId: typeof value.submissionId === 'string' ? value.submissionId : ''
         };
     } catch {
         return emptyWorkoutDraft();

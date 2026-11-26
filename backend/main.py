@@ -15,7 +15,7 @@ Query design notes:
 import os
 
 from fastapi import FastAPI, Depends, HTTPException
-from database import SessionLocal, engine
+from database import SessionLocal
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -62,6 +62,9 @@ app.add_middleware(
 
 password_hasher = PasswordHash.recommended()
 
+# The app doesn't create or change tables. Run `alembic upgrade head` before
+# starting it (see alembic/README).
+
 
 def get_db():
     """FastAPI dependency: open a session for one request and always close it."""
@@ -70,24 +73,6 @@ def get_db():
         yield db
     finally:
         db.close()
-
-
-def create_tables_and_indexes():
-    """Create any missing tables, then any missing indexes.
-
-    create_all() skips tables that already exist, and it skips their indexes
-    along with them. Indexes added to models.py after a table was first created
-    would never be built on an existing database, so each index is created
-    separately with checkfirst=True. That makes this safe to run on every
-    startup.
-    """
-    models.Base.metadata.create_all(bind=engine)
-    for table in models.Base.metadata.sorted_tables:
-        for index in table.indexes:
-            index.create(bind=engine, checkfirst=True)
-
-
-create_tables_and_indexes()
 
 
 def create_token(data: dict, expires_delta: timedelta = None):
@@ -707,6 +692,109 @@ def create_set(
     db.add(new_set)
     db.commit()
     return new_set
+
+
+def set_values(item):
+    """The user-entered values of a set, in a form that can be sorted and compared."""
+    return (item.exercise_id, item.set_number, item.weight, item.reps)
+
+
+def replay_submission(request_id: str, data: schemas.CompletedWorkoutCreate, db: Session, user_id: int):
+    """Handle a request_id that may already be saved.
+
+    Returns None if it's new. If it was saved with the same contents, returns
+    the stored workout, so a retry looks like the original success. If the
+    contents differ, raises 409 instead of silently dropping the new entries.
+    """
+    # One query loads the earlier workout together with all of its sets.
+    rows = (
+        db.query(models.Workouts, models.Sets)
+        .select_from(models.WorkoutSubmission)
+        .join(models.Workouts, models.Workouts.id == models.WorkoutSubmission.workout_id)
+        .join(models.Sets, models.Sets.workout_id == models.Workouts.id)
+        .filter(
+            models.WorkoutSubmission.user_id == user_id,
+            models.WorkoutSubmission.request_id == request_id
+        )
+        .order_by(models.Sets.id)
+        .all()
+    )
+    if not rows:
+        return None
+    workout = rows[0][0]
+    saved_sets = [saved_set for _, saved_set in rows]
+    same_day = workout.split_day_id == data.split_day_id
+    if not same_day or sorted(map(set_values, saved_sets)) != sorted(map(set_values, data.sets)):
+        raise HTTPException(status_code=409, detail="An earlier version of this workout was already saved.")
+    return {"workout": workout, "sets": saved_sets}
+
+
+@app.post("/workouts/complete")
+def save_completed_workout(
+    data: schemas.CompletedWorkoutCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Save a workout and all of its sets in one transaction (all or nothing).
+
+    Safe to retry: sending the same request_id again returns the saved workout
+    instead of creating another one.
+    """
+    # Read the id up front: a rollback would expire current_user.
+    user_id = current_user.id
+    request_id = str(data.request_id)
+
+    # Checked first, so a retry still succeeds if the day was edited since.
+    saved = replay_submission(request_id, data, db, user_id)
+    if saved:
+        return saved
+
+    keys = [(item.exercise_id, item.set_number) for item in data.sets]
+    if len(keys) != len(set(keys)):
+        raise HTTPException(status_code=422, detail="Each set can only be listed once")
+
+    # One query checks day ownership and lists the day's exercise IDs. Inactive
+    # exercises are allowed, so a workout isn't lost if one was removed in
+    # another tab while it was being logged.
+    rows = (
+        db.query(models.SplitDay.id, models.Exercise.id)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
+        .outerjoin(models.Exercise, models.Exercise.split_day_id == models.SplitDay.id)
+        .filter(
+            models.SplitDay.id == data.split_day_id,
+            models.Split.user_id == user_id
+        )
+        .all()
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Day not found")
+    day_exercise_ids = {exercise_id for _, exercise_id in rows}
+    if any(item.exercise_id not in day_exercise_ids for item in data.sets):
+        raise HTTPException(status_code=404, detail="Exercise not found")
+
+    try:
+        workout = models.Workouts(
+            user_id=user_id,
+            split_day_id=data.split_day_id,
+            date=datetime.now(timezone.utc)
+        )
+        db.add(workout)
+        # flush() sends the INSERT to get the new ID, but commits nothing yet.
+        db.flush()
+        new_sets = [models.Sets(workout_id=workout.id, **item.model_dump()) for item in data.sets]
+        db.add_all(new_sets)
+        db.add(models.WorkoutSubmission(user_id=user_id, request_id=request_id, workout_id=workout.id))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # Two copies of this request can arrive together. The primary key lets
+        # only one commit; the other returns what the winner saved.
+        saved = replay_submission(request_id, data, db, user_id)
+        if saved:
+            return saved
+        raise
+
+    return {"workout": workout, "sets": new_sets}
 
 
 @app.get("/splits/{splitId}/days/{dayId}/previous-workout")

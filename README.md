@@ -62,6 +62,14 @@ Activate the virtual environment:
 
     source venv/bin/activate
 
+Install dependencies:
+
+    pip install -r requirements.txt
+
+Create or update the database tables (also required on every deployment, before the server starts):
+
+    alembic upgrade head
+
 Start the FastAPI server:
 
     uvicorn main:app --reload

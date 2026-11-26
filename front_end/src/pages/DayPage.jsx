@@ -1,5 +1,5 @@
 import useWorkoutDraft from "../useWorkoutDraft";
-import { workoutDraftKey } from "../workoutDraft";
+import { createSubmissionId, workoutDraftKey } from "../workoutDraft";
 import ExerciseNotes from "../components/ExerciseNotes";
 import ExerciseSettings from "../components/ExerciseSettings";
 import { useParams } from "react-router-dom";
@@ -21,7 +21,7 @@ function DayPage() {
 // manage exercises, and save the session.
 function WorkoutDay({ splitId, dayId, draftKey }) {
     const { draft, updateDraft, storageError } = useWorkoutDraft(draftKey);
-    const { setData, setCounts, newExerciseName, targetSets } = draft;
+    const { setData, setCounts, newExerciseName, targetSets, submissionId } = draft;
     // Setters for the draft fields. Each call also saves the draft to localStorage.
     const setSetData = value => updateDraft("setData", value);
     const setSetCounts = value => updateDraft("setCounts", value);
@@ -162,8 +162,9 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
             exercises.filter((exercise) => exercise.id !== exerciseId)
         );
     };
-    // Save the session: create a workout, then POST each completed set to it in order.
-    // Afterwards, merge the saved sets into "previous" values and clear the draft.
+    // Save the whole session in one request. The submission ID is stored in the
+    // draft before sending and kept until the server confirms, so pressing Finish
+    // again after a dropped connection or a refresh can't save the workout twice.
     const handleFinishWorkout = async () => {
         if (finishingRef.current) return;
         const completedSets = collectCompletedSets(exercises, setData, setCounts);
@@ -178,41 +179,37 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
         setIsFinishing(true);
         try {
             const token = localStorage.getItem("token");
-            const workoutResponse = await fetch(
-                `${API_URL}/workouts`,
-                {
+            const send = (requestId) => {
+                updateDraft("submissionId", requestId);
+                return fetch(`${API_URL}/workouts/complete`, {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/json",
                         Authorization: `Bearer ${token}`
                     },
                     body: JSON.stringify({
-                        split_day_id: Number(dayId)
+                        request_id: requestId,
+                        split_day_id: Number(dayId),
+                        sets: completedSets
                     })
-                }
-            );
-            if (!workoutResponse.ok) {
-                alert("Could not create workout");
-                return;
-            }
-            const workout = await workoutResponse.json();
-            const savedSets = [];
-            for (const completedSet of completedSets) {
-                const response = await fetch(`${API_URL}/sets`, {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        Authorization: `Bearer ${token}`
-                    },
-                    body: JSON.stringify({ ...completedSet, workout_id: workout.id })
                 });
-                if (!response.ok) {
-                    const errorData = await response.json();
-                    alert(errorData.detail || "Could not save set.");
+            };
+            let response = await send(submissionId || createSubmissionId());
+            // 409: this ID was already saved with different entries (they were
+            // edited after a save whose response never arrived). Let the user choose.
+            if (response.status === 409) {
+                if (!window.confirm("An earlier version of this workout was already saved (see Statistics). Save your current entries as an additional workout?")) {
                     return;
                 }
-                savedSets.push(await response.json());
+                response = await send(createSubmissionId());
             }
+            if (!response.ok) {
+                const errorData = await response.json();
+                // Validation errors send a list in `detail`, so only show plain strings.
+                alert(typeof errorData.detail === "string" ? errorData.detail : "Could not save workout.");
+                return;
+            }
+            const { sets: savedSets } = await response.json();
             // Newly saved sets replace older values for the same exercise and set number.
             setPreviousSets(previous => {
                 const updated = new Map(previous.map(set => [`${set.exercise_id}:${set.set_number}`, set]));
@@ -221,10 +218,11 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
             });
             setSetData({});
             setSetCounts({});
+            updateDraft("submissionId", "");
             alert("Workout saved!");
         } catch (error) {
             console.error(error);
-            alert("Could not finish saving the workout. Please try again.");
+            alert("Could not confirm the workout was saved. Your entries are still here; press Finish Workout to try again.");
         } finally {
             finishingRef.current = false;
             setIsFinishing(false);
