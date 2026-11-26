@@ -1,7 +1,23 @@
+"""FastAPI application: authentication plus the workout-tracking REST API.
+
+Query design notes:
+- Ownership checks are folded into the query that loads the data (a join
+  against Split.user_id) instead of running a separate "does this split
+  belong to you?" query first.
+- Endpoints that need related rows fetch them with joins in one statement,
+  so there are no per-row follow-up queries (the "N+1" problem).
+- Renames and soft deletes run as a single UPDATE (with RETURNING where the
+  row is sent back), not a SELECT followed by an UPDATE.
+- Sessions keep loaded values after commit (see database.py), so writes don't
+  need an extra db.refresh() SELECT before the response is sent.
+"""
+
 import os
 
 from fastapi import FastAPI, Depends, HTTPException
-from database import SessionLocal, Base, engine
+from database import SessionLocal, engine
+from sqlalchemy import and_, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pwdlib import PasswordHash
 import models
@@ -18,14 +34,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# JWT signing settings. SECRET_KEY must be set in the environment (or .env).
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
+# Reads "Authorization: Bearer <token>" from incoming requests.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
 app = FastAPI()
 
+# Front-end origins allowed to call this API from a browser.
 origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -43,16 +62,36 @@ app.add_middleware(
 
 password_hasher = PasswordHash.recommended()
 
+
 def get_db():
+    """FastAPI dependency: open a session for one request and always close it."""
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
 
-models.Base.metadata.create_all(bind=engine)
 
-def create_token(data:dict, expires_delta: timedelta = None):
+def create_tables_and_indexes():
+    """Create any missing tables, then any missing indexes.
+
+    create_all() skips tables that already exist, and it skips their indexes
+    along with them. Indexes added to models.py after a table was first created
+    would never be built on an existing database, so each index is created
+    separately with checkfirst=True. That makes this safe to run on every
+    startup.
+    """
+    models.Base.metadata.create_all(bind=engine)
+    for table in models.Base.metadata.sorted_tables:
+        for index in table.indexes:
+            index.create(bind=engine, checkfirst=True)
+
+
+create_tables_and_indexes()
+
+
+def create_token(data: dict, expires_delta: timedelta = None):
+    """Sign a JWT containing `data`. Expires after 4 hours unless told otherwise."""
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
@@ -62,7 +101,9 @@ def create_token(data:dict, expires_delta: timedelta = None):
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
+
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+    """FastAPI dependency: decode the bearer token and load the matching user (401 if invalid)."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         user_id: str = payload.get("sub")
@@ -70,62 +111,164 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
             raise HTTPException(status_code=401, detail="Invalid token")
         user_id = int(user_id)
     except InvalidTokenError:
-        raise HTTPException(status_code=401, detail = "Invalid Token")
-    user = db.query(models.User).filter(models.User.id == int(user_id)).first()
+        raise HTTPException(status_code=401, detail="Invalid Token")
+    # db.get() is a primary-key lookup.
+    user = db.get(models.User, user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
     return user
 
 
-    
+# ---------------------------------------------------------------------------
+# Ownership helpers
+# ---------------------------------------------------------------------------
+
+def owned_split_ids(user_id: int, split_id: int):
+    """Subquery that returns split_id only when that split belongs to user_id.
+
+    Use it inside a WHERE clause, e.g. SplitDay.split_id.in_(owned_split_ids(...)),
+    so the ownership check runs in the same statement as the real work.
+    """
+    return select(models.Split.id).where(
+        models.Split.id == split_id,
+        models.Split.user_id == user_id
+    )
+
+
+def owned_day_ids(user_id: int, split_id: int, day_id: int):
+    """Subquery that returns day_id only when that day sits in a split owned by user_id."""
+    return select(models.SplitDay.id).where(
+        models.SplitDay.id == day_id,
+        models.SplitDay.split_id.in_(owned_split_ids(user_id, split_id))
+    )
+
+
+def owned_exercise_filter(user_id: int, split_id: int, day_id: int, exercise_id: int, active_only: bool):
+    """WHERE conditions matching one exercise in the given day, split, and user."""
+    conditions = [
+        models.Exercise.id == exercise_id,
+        models.Exercise.split_day_id.in_(owned_day_ids(user_id, split_id, day_id)),
+    ]
+    if active_only:
+        conditions.append(models.Exercise.is_active.is_(True))
+    return conditions
+
+
+def get_owned_exercise(splitId, dayId, exerciseId, db, current_user, active_only=True):
+    """Load one exercise the user owns, or raise 404, in a single query."""
+    exercise = db.query(models.Exercise).filter(
+        *owned_exercise_filter(current_user.id, splitId, dayId, exerciseId, active_only)
+    ).first()
+    if not exercise:
+        raise HTTPException(status_code=404, detail="Exercise not found")
+    return exercise
+
+
+def load_day_with_active_exercises(splitId, dayId, db, current_user):
+    """Return (day, active exercises in order) for a day the user owns, or raise 404.
+
+    One query: the day is joined to its split (the ownership check) and then
+    LEFT JOINed to its active exercises. A day with no exercises still comes
+    back as one row whose exercise column is None.
+    """
+    rows = (
+        db.query(models.SplitDay, models.Exercise)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
+        .outerjoin(
+            models.Exercise,
+            and_(
+                models.Exercise.split_day_id == models.SplitDay.id,
+                models.Exercise.is_active.is_(True)
+            )
+        )
+        .filter(
+            models.SplitDay.id == dayId,
+            models.SplitDay.split_id == splitId,
+            models.Split.user_id == current_user.id
+        )
+        .order_by(models.Exercise.exercise_order)
+        .all()
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Split or day not found")
+    day = rows[0][0]
+    exercises = [exercise for _, exercise in rows if exercise is not None]
+    return day, exercises
+
+
+def require_name(name: str) -> str:
+    """Trim a submitted name and reject it if it's blank (422)."""
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Name cannot be blank")
+    return name
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
 
 @app.post("/register")
 def register_user(
     user: schemas.UserCreate,
     db: Session = Depends(get_db)
 ):
-    existing_user = db.query(models.User).filter(models.User.username == user.username).first()
-    if existing_user:
-        raise HTTPException(status_code=400, detail="Username already registered")
-
+    """Create an account. The username column's UNIQUE constraint catches duplicates."""
     hashed_password = password_hasher.hash(user.password)
     new_user = models.User(username=user.username, password_hash=hashed_password)
     db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
+    try:
+        # Insert straight away instead of checking for the username first. The
+        # database rejects duplicates by itself, which saves a query and avoids
+        # a race where two sign-ups with the same name both pass the check.
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Username already registered")
     return {"message": "User registered successfully", "user_id": new_user.id}
+
 
 @app.post("/login")
 def login_user(
     form_data: OAuth2PasswordRequestForm = Depends(),
-    db:Session = Depends(get_db)
+    db: Session = Depends(get_db)
 ):
+    """Check a username and password, then return a bearer token."""
     existing_user = db.query(models.User).filter(models.User.username == form_data.username).first()
 
+    # Same message for "no such user" and "wrong password", so the response
+    # doesn't reveal which usernames exist.
     if existing_user is None:
         raise HTTPException(status_code=400, detail="Invalid username or password")
-    
-    password_check = password_hasher.verify(form_data.password, existing_user.password_hash)
 
-    if not password_check:
+    if not password_hasher.verify(form_data.password, existing_user.password_hash):
         raise HTTPException(status_code=400, detail="Invalid username or password")
 
-    access_token = create_token(
-        data={"sub": str(existing_user.id)}
-    )
+    access_token = create_token(data={"sub": str(existing_user.id)})
 
     return {
         "access_token": access_token,
         "token_type": "bearer"
     }
 
+
+# ---------------------------------------------------------------------------
+# Splits
+# ---------------------------------------------------------------------------
+
 @app.get("/splits")
 def get_splits(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    splits = db.query(models.Split).filter(models.Split.user_id == current_user.id).all()
-    return splits
+    """List the user's splits, oldest first."""
+    return (
+        db.query(models.Split)
+        .filter(models.Split.user_id == current_user.id)
+        .order_by(models.Split.id)
+        .all()
+    )
+
 
 @app.post("/splits")
 def create_split(
@@ -133,109 +276,81 @@ def create_split(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    new_split = models.Split(
-        name = split.name,
-        user_id = current_user.id
-    )
-
+    """Create a new split for the user."""
+    new_split = models.Split(name=split.name, user_id=current_user.id)
     db.add(new_split)
     db.commit()
-    db.refresh(new_split)
-
     return new_split
+
 
 @app.get("/splits/{splitId}")
 def get_split(
-    splitId: int, 
+    splitId: int,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
+    """Fetch one split owned by the user."""
     split = db.query(models.Split).filter(
         models.Split.id == splitId,
         models.Split.user_id == current_user.id
     ).first()
 
     if not split:
-        raise HTTPException(
-            status_code=404,
-            detail="Split not found"
-        )
+        raise HTTPException(status_code=404, detail="Split not found")
 
     return split
+
 
 @app.patch("/splits/{splitId}")
 def rename_split(
     splitId: int,
-    update: schemas.NameUpdate,
+    update_data: schemas.NameUpdate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
+    """Rename a split using one UPDATE ... RETURNING statement."""
+    name = require_name(update_data.name)
+    split = db.execute(
+        update(models.Split)
+        .where(models.Split.id == splitId, models.Split.user_id == current_user.id)
+        .values(name=name)
+        .returning(models.Split)
+    ).scalar_one_or_none()
     if not split:
         raise HTTPException(status_code=404, detail="Split not found")
-    name = update.name.strip()
-    if not name:
-        raise HTTPException(status_code=422, detail="Name cannot be blank")
-    split.name = name
     db.commit()
-    db.refresh(split)
     return split
 
 
-@app.patch("/splits/{splitId}/days/{dayId}")
-def rename_split_day(
-    splitId: int,
-    dayId: int,
-    update: schemas.NameUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
-):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
-    if not split:
-        raise HTTPException(status_code=404, detail="Split not found")
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId,
-        models.SplitDay.split_id == splitId
-    ).first()
-    if not day:
-        raise HTTPException(status_code=404, detail="Day not found")
-    name = update.name.strip()
-    if not name:
-        raise HTTPException(status_code=422, detail="Name cannot be blank")
-    day.name = name
-    db.commit()
-    db.refresh(day)
-    return day
-
+# ---------------------------------------------------------------------------
+# Split days
+# ---------------------------------------------------------------------------
 
 @app.get("/splits/{splitId}/days")
 def get_split_days(
     splitId: int,
     db: Session = Depends(get_db),
-    current_user = Depends(get_current_user)
+    current_user=Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
+    """List a split's days in order.
 
-    if not split:
-        raise HTTPException(
-            status_code=404,
-            detail="Split not found"
-        )
+    The split LEFT JOINs its days, so one query both checks ownership and
+    loads the days. A split with no days still returns one row (day = None),
+    which tells "empty split" apart from "not your split".
+    """
+    rows = (
+        db.query(models.Split.id, models.SplitDay)
+        .outerjoin(models.SplitDay, models.SplitDay.split_id == models.Split.id)
+        .filter(models.Split.id == splitId, models.Split.user_id == current_user.id)
+        .order_by(models.SplitDay.day_order)
+        .all()
+    )
 
-    days = db.query(models.SplitDay).filter(
-        models.SplitDay.split_id == splitId
-    ).order_by(models.SplitDay.day_order).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Split not found")
 
-    return days
+    return [day for _, day in rows if day is not None]
+
 
 @app.post("/splits/{splitId}/days")
 def create_split_day(
@@ -244,53 +359,85 @@ def create_split_day(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(models.Split.id == splitId, models.Split.user_id == current_user.id).first()
-
-    if split is None:
-        raise HTTPException(status_code=404, detail="Split not found")
-
-    existing_days = (
-        db.query(models.SplitDay)
-        .filter(models.SplitDay.split_id == splitId)
-        .count()
+    """Add a day to the end of a split."""
+    # One query checks ownership and counts the existing days (correlated
+    # subquery), which gives the new day's position.
+    day_count = (
+        select(func.count(models.SplitDay.id))
+        .where(models.SplitDay.split_id == models.Split.id)
+        .scalar_subquery()
     )
-
-    new_split_day = models.SplitDay(
-        name = split_day.name,
-        split_id = split.id,
-        day_order = existing_days + 1
-    )
-
-    db.add(new_split_day)
-    db.commit()
-    db.refresh(new_split_day)
-
-    return new_split_day
-
-@app.get("/splits/{splitId}/days/{dayId}")
-def get_split_day(
-    splitId:int,
-    dayId:int,
-    db: Session = Depends(get_db),
-    current_user = Depends(get_current_user)
-):
-    split = db.query(models.Split).filter(
+    row = db.query(models.Split.id, day_count).filter(
         models.Split.id == splitId,
         models.Split.user_id == current_user.id
     ).first()
 
-    if not split:
+    if row is None:
         raise HTTPException(status_code=404, detail="Split not found")
 
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId,
-        models.SplitDay.user_id == current_user.id
-    ).first()
+    new_split_day = models.SplitDay(
+        name=split_day.name,
+        split_id=splitId,
+        day_order=row[1] + 1
+    )
+    db.add(new_split_day)
+    db.commit()
+    return new_split_day
+
+
+@app.get("/splits/{splitId}/days/{dayId}")
+def get_split_day(
+    splitId: int,
+    dayId: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user)
+):
+    """Fetch one day, checking that its split belongs to the user."""
+    day = (
+        db.query(models.SplitDay)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
+        .filter(
+            models.SplitDay.id == dayId,
+            models.SplitDay.split_id == splitId,
+            models.Split.user_id == current_user.id
+        )
+        .first()
+    )
 
     if not day:
-        raise HTTPException(status_code=404, detail="Split not found")
+        raise HTTPException(status_code=404, detail="Day not found")
 
     return day
+
+
+@app.patch("/splits/{splitId}/days/{dayId}")
+def rename_split_day(
+    splitId: int,
+    dayId: int,
+    update_data: schemas.NameUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Rename a day using one UPDATE ... RETURNING with the ownership check in WHERE."""
+    name = require_name(update_data.name)
+    day = db.execute(
+        update(models.SplitDay)
+        .where(
+            models.SplitDay.id == dayId,
+            models.SplitDay.split_id.in_(owned_split_ids(current_user.id, splitId))
+        )
+        .values(name=name)
+        .returning(models.SplitDay)
+    ).scalar_one_or_none()
+    if not day:
+        raise HTTPException(status_code=404, detail="Split or day not found")
+    db.commit()
+    return day
+
+
+# ---------------------------------------------------------------------------
+# Exercises
+# ---------------------------------------------------------------------------
 
 @app.post("/splits/{splitId}/days/{dayId}/exercises")
 def create_exercise(
@@ -298,223 +445,55 @@ def create_exercise(
     dayId: int,
     exercise: schemas.ExerciseCreate,
     db: Session = Depends(get_db),
-    current_user = Depends(get_current_user)
+    current_user=Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
-
-    if not split:
-        raise HTTPException(status_code=404, detail="Split not found")
-
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId,
-        models.SplitDay.split_id == splitId
-    ).first()
-
-    if not day:
-        raise HTTPException(status_code=404, detail="Day not found")
-
-    last_exercise = db.query(models.Exercise).filter(
-        models.Exercise.split_day_id == dayId
-    ).order_by(
-        models.Exercise.exercise_order.desc()
-    ).first()
-
-    if last_exercise:
-        exercise_order = last_exercise.exercise_order + 1
-    else:
-        exercise_order = 1
-
-    new_exercise = models.Exercise(
-        name=exercise.name,
-        target_sets=exercise.target_sets,
-        split_day_id=dayId,
-        exercise_order=exercise_order
+    """Add an exercise to the end of a day's list."""
+    # One query checks ownership and finds the highest exercise_order so far.
+    # Inactive exercises count too, so positions are never reused.
+    max_order = (
+        select(func.coalesce(func.max(models.Exercise.exercise_order), 0))
+        .where(models.Exercise.split_day_id == models.SplitDay.id)
+        .scalar_subquery()
     )
-
-    db.add(new_exercise)
-    db.commit()
-    db.refresh(new_exercise)
-
-    return new_exercise
-
-@app.get("/splits/{splitId}/days/{dayId}/exercises")
-def get_exercises(
-    splitId: int,
-    dayId:int,
-    db: Session = Depends(get_db),
-    current_user = Depends(get_current_user)
-):
-
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
-
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.split_id == splitId,
-        models.SplitDay.id == dayId
-    ).first()
-
-    if not day or not split:
-        raise HTTPException(status_code=404, detail="Split or day not found")
-
-    exercises = db.query(models.Exercise).filter(
-        models.Exercise.split_day_id == dayId,
-        models.Exercise.is_active == True
-    ).order_by(
-        models.Exercise.exercise_order
-    ).all()
-
-    return {
-        "exercises": exercises,
-        "day": day
-    }
-
-@app.post("/workouts")
-def create_workout(
-    workout: schemas.WorkoutCreate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
-):
-    day = (
-        db.query(models.SplitDay)
-        .join(
-            models.Split,
-            models.SplitDay.split_id == models.Split.id
-        )
+    row = (
+        db.query(models.SplitDay.id, max_order)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
         .filter(
-            models.SplitDay.id == workout.split_day_id,
+            models.SplitDay.id == dayId,
+            models.SplitDay.split_id == splitId,
             models.Split.user_id == current_user.id
         )
         .first()
     )
 
-    if not day:
-        raise HTTPException(
-            status_code=404,detail="Day not found"
-        )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Split or day not found")
 
-    new_workout = models.Workouts(
-        user_id = current_user.id,
-        split_day_id=workout.split_day_id,
-        date=datetime.now(timezone.utc)
+    new_exercise = models.Exercise(
+        name=exercise.name,
+        target_sets=exercise.target_sets,
+        split_day_id=dayId,
+        exercise_order=row[1] + 1
     )
-
-    db.add(new_workout)
+    db.add(new_exercise)
     db.commit()
-    db.refresh(new_workout)
-
-    return new_workout
-
-@app.post("/sets")
-def create_set(
-    set_data: schemas.SetCreate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
-):
-    workout = db.query(models.Workouts).filter(
-        models.Workouts.id == set_data.workout_id,
-        models.Workouts.user_id == current_user.id
-    ).first()
-
-    if not workout:
-        raise HTTPException(
-            status_code=404,
-            detail="Workout not found"
-        )
-
-    exercise = db.query(models.Exercise).filter(
-        models.Exercise.id == set_data.exercise_id
-    ).first()
-
-    if not exercise:
-        raise HTTPException(
-            status_code=404,
-            detail="Exercise not found"
-        )
-
-    new_set = models.Sets(
-        exercise_id=set_data.exercise_id,
-        workout_id=set_data.workout_id,
-        set_number=set_data.set_number,
-        weight=set_data.weight,
-        reps=set_data.reps
-    )
-
-    db.add(new_set)
-    db.commit()
-    db.refresh(new_set)
-
-    return new_set
+    return new_exercise
 
 
-@app.get("/splits/{splitId}/days/{dayId}/previous-workout")
-def get_previous_workout(
+@app.get("/splits/{splitId}/days/{dayId}/exercises")
+def get_exercises(
     splitId: int,
     dayId: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
+    current_user=Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
-
-    if not split:
-        raise HTTPException(
-            status_code=404,
-            detail="Split not found"
-        )
-
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId,
-        models.SplitDay.split_id == splitId
-    ).first()
-
-    if not day:
-        raise HTTPException(
-            status_code=404,
-            detail="Day not found"
-        )
-
-    previous_workout = db.query(models.Workouts).filter(
-        models.Workouts.user_id == current_user.id,
-        models.Workouts.split_day_id == dayId
-    ).order_by(
-        models.Workouts.date.desc()
-    ).first()
-
-    if not previous_workout:
-        return {
-            "previous_workout": None,
-            "sets": []
-        }
-
-    # Keep the latest recorded value for each exercise/set, even when a
-    # more recent session skipped that exercise or set.
-    recorded_sets = (
-        db.query(models.Sets)
-        .join(models.Workouts, models.Sets.workout_id == models.Workouts.id)
-        .filter(
-            models.Workouts.user_id == current_user.id,
-            models.Workouts.split_day_id == dayId
-        )
-        .order_by(models.Workouts.date.desc(), models.Workouts.id.desc(), models.Sets.id.desc())
-        .all()
-    )
-    latest_sets = {}
-    for recorded_set in recorded_sets:
-        key = (recorded_set.exercise_id, recorded_set.set_number)
-        if key not in latest_sets:
-            latest_sets[key] = recorded_set
-
+    """Return a day and its active exercises in order."""
+    day, exercises = load_day_with_active_exercises(splitId, dayId, db, current_user)
     return {
-        "previous_workout": previous_workout,
-        "sets": list(latest_sets.values())
+        "exercises": exercises,
+        "day": day
     }
+
 
 @app.delete("/splits/{splitId}/days/{dayId}/exercises/{exerciseId}")
 def delete_exercise(
@@ -524,47 +503,19 @@ def delete_exercise(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
-
-    if not split:
-        raise HTTPException(
-            status_code=404,
-            detail="Split not found"
-        )
-
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId,
-        models.SplitDay.split_id == splitId
-    ).first()
-
-    if not day:
-        raise HTTPException(
-            status_code=404,
-            detail="Day not found"
-        )
-
-    exercise = db.query(models.Exercise).filter(
-        models.Exercise.id == exerciseId,
-        models.Exercise.split_day_id == dayId
-    ).first()
-
-    if not exercise:
-        raise HTTPException(
-            status_code=404,
-            detail="Exercise not found"
-        )
-
-    exercise.is_active = False
-
+    """Soft-delete an exercise (sets is_active to False) so its history stays intact."""
+    result = db.execute(
+        update(models.Exercise)
+        .where(*owned_exercise_filter(current_user.id, splitId, dayId, exerciseId, active_only=False))
+        .values(is_active=False)
+        # Nothing in this session has the exercise loaded, so skip syncing it.
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Exercise not found")
     db.commit()
-    db.refresh(exercise)
+    return {"message": "Exercise removed successfully"}
 
-    return {
-        "message": "Exercise removed successfully"
-    }
 
 @app.put("/splits/{splitId}/days/{dayId}/exercise-settings")
 def update_exercise_settings(
@@ -574,20 +525,12 @@ def update_exercise_settings(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId, models.Split.user_id == current_user.id
-    ).first()
-    if not split:
-        raise HTTPException(status_code=404, detail="Split not found")
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId, models.SplitDay.split_id == splitId
-    ).first()
-    if not day:
-        raise HTTPException(status_code=404, detail="Day not found")
-    exercises = db.query(models.Exercise).filter(
-        models.Exercise.split_day_id == dayId,
-        models.Exercise.is_active == True
-    ).all()
+    """Rename, resize, and reorder all of a day's active exercises at once.
+
+    The request must list exactly the day's active exercises. If the list is
+    out of date (another tab added or deleted one), the request gets a 409.
+    """
+    _, exercises = load_day_with_active_exercises(splitId, dayId, db, current_user)
     by_id = {exercise.id: exercise for exercise in exercises}
     ids = [item.id for item in settings.exercises]
     if len(ids) != len(set(ids)) or set(ids) != set(by_id):
@@ -595,14 +538,13 @@ def update_exercise_settings(
     for item in settings.exercises:
         if not item.name.strip() or item.target_sets < 1:
             raise HTTPException(status_code=422, detail="Each exercise needs a name and at least one set")
+    # The list position becomes the new exercise_order (starting at 1).
     for order, item in enumerate(settings.exercises, start=1):
         exercise = by_id[item.id]
         exercise.name = item.name.strip()
         exercise.target_sets = item.target_sets
         exercise.exercise_order = order
     db.commit()
-    for exercise in exercises:
-        db.refresh(exercise)
     return sorted(exercises, key=lambda exercise: exercise.exercise_order)
 
 
@@ -615,40 +557,12 @@ def update_exercise(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    split = db.query(models.Split).filter(
-        models.Split.id == splitId,
-        models.Split.user_id == current_user.id
-    ).first()
+    """Replace an exercise with a new version in the same position.
 
-    if not split:
-        raise HTTPException(
-            status_code=404,
-            detail="Split not found"
-        )
-
-    day = db.query(models.SplitDay).filter(
-        models.SplitDay.id == dayId,
-        models.SplitDay.split_id == splitId
-    ).first()
-
-    if not day:
-        raise HTTPException(
-            status_code=404,
-            detail="Day not found"
-        )
-
-    old_exercise = db.query(models.Exercise).filter(
-        models.Exercise.id == exerciseId,
-        models.Exercise.split_day_id == dayId,
-        models.Exercise.is_active == True
-    ).first()
-
-    if not old_exercise:
-        raise HTTPException(
-            status_code=404,
-            detail="Exercise not found"
-        )
-
+    The old row is deactivated rather than edited, so sets recorded against it
+    keep the old name and settings.
+    """
+    old_exercise = get_owned_exercise(splitId, dayId, exerciseId, db, current_user, active_only=True)
     old_exercise.is_active = False
 
     new_exercise = models.Exercise(
@@ -658,173 +572,14 @@ def update_exercise(
         exercise_order=old_exercise.exercise_order,
         is_active=True
     )
-
     db.add(new_exercise)
-
     db.commit()
-    db.refresh(new_exercise)
-
     return new_exercise
 
-@app.get("/stats")
-def get_stats(
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
-):
-    workouts = db.query(models.Workouts).filter(
-        models.Workouts.user_id == current_user.id
-    ).all()
 
-    workout_ids = [workout.id for workout in workouts]
-
-    if not workout_ids:
-        return {
-            "total_workouts": 0,
-            "total_sets": 0,
-            "total_volume":0
-        }
-
-    sets=db.query(models.Sets).filter(
-        models.Sets.workout_id.in_(workout_ids)
-    ).all()
-
-    total_volume = 0
-    
-
-    for set in sets:
-        total_volume += set.weight * set.reps
-
-    return {
-        "total_workouts": len(workouts),
-        "total_sets": len(sets),
-        "total_volume": total_volume
-
-    }
-
-@app.get("/recent/workouts")
-def get_recent_workouts(
-    db:Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
-):
-    workouts = (
-        db.query(models.Workouts)
-        .filter(models.Workouts.user_id == current_user.id)
-        .order_by(models.Workouts.date.desc(), models.Workouts.id.desc())
-        .limit(5)
-        .all()
-    )
-
-    result = []
-
-    for workout in workouts:
-        day = (
-            db.query(models.SplitDay)
-            .filter(models.SplitDay.id == workout.split_day_id)
-            .first()
-        )
-
-        sets = (
-            db.query(models.Sets)
-            .filter(models.Sets.workout_id == workout.id)
-            .order_by(
-                models.Sets.exercise_id,
-                models.Sets.set_number
-            )
-            .all()
-        )
-
-        exercises = {}
-
-        for set in sets:
-
-            exercise = (
-                db.query(models.Exercise)
-                .filter(set.exercise_id == models.Exercise.id)
-                .first()
-            )
-
-            if set.exercise_id not in exercises:
-                exercises[set.exercise_id] = {
-                    "exercise_id": set.exercise_id,
-                    "name": exercise.name if exercise else "Deleted exercise",
-                    "sets": []
-                }
-
-            exercises[set.exercise_id]["sets"].append({
-                "set_number": set.set_number,
-                "weight": set.weight,
-                "reps": set.reps
-            })
-
-        result.append({
-            "id": workout.id,
-            "date": workout.date,
-            "day_name": day.name if day else "Deleted training day",
-            "exercises": list(exercises.values())
-        })
-
-    return result
-
-
-@app.get("/stats/volume-trends")
-def get_volume_trends(
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user)
-):
-    rows = (
-        db.query(models.Workouts, models.Sets, models.Exercise, models.SplitDay, models.Split)
-        .join(models.Sets, models.Sets.workout_id == models.Workouts.id)
-        .join(models.Exercise, models.Exercise.id == models.Sets.exercise_id)
-        .join(models.SplitDay, models.SplitDay.id == models.Workouts.split_day_id)
-        .join(models.Split, models.Split.id == models.SplitDay.split_id)
-        .filter(models.Workouts.user_id == current_user.id, models.Split.user_id == current_user.id)
-        .order_by(models.Workouts.date.asc(), models.Workouts.id.asc())
-        .all()
-    )
-    days = {}
-    exercises = {}
-    sessions = {}
-    for workout, recorded_set, exercise, day, split in rows:
-        days[day.id] = {"id": day.id, "name": day.name, "split_name": split.name}
-        if exercise.is_active:
-            exercises[exercise.id] = {"id": exercise.id, "name": exercise.name, "day_id": day.id}
-        if workout.id not in sessions:
-            date = workout.date
-            if date.tzinfo is None:
-                date = date.replace(tzinfo=timezone.utc)
-            sessions[workout.id] = {
-                "id": workout.id, "date": date.isoformat(), "day_id": day.id,
-                "volume": 0, "exercise_volumes": {}, "exercise_sets": {}
-            }
-        session = sessions[workout.id]
-        volume = recorded_set.weight * recorded_set.reps
-        session["volume"] += volume
-        key = str(exercise.id)
-        session["exercise_volumes"][key] = session["exercise_volumes"].get(key, 0) + volume
-        session["exercise_sets"].setdefault(key, []).append({
-            "id": recorded_set.id, "set_number": recorded_set.set_number,
-            "weight": recorded_set.weight, "reps": recorded_set.reps
-        })
-    return {"days": list(days.values()), "exercises": list(exercises.values()), "sessions": list(sessions.values())}
-
-
-def get_owned_note_exercise(splitId, dayId, exerciseId, db, current_user):
-    exercise = (
-        db.query(models.Exercise)
-        .join(models.SplitDay, models.SplitDay.id == models.Exercise.split_day_id)
-        .join(models.Split, models.Split.id == models.SplitDay.split_id)
-        .filter(
-            models.Split.id == splitId,
-            models.Split.user_id == current_user.id,
-            models.SplitDay.id == dayId,
-            models.Exercise.id == exerciseId,
-            models.Exercise.is_active == True
-        ).first()
-    )
-    if not exercise:
-        raise HTTPException(status_code=404, detail="Exercise not found")
-    return exercise
-
+# ---------------------------------------------------------------------------
+# Exercise notes
+# ---------------------------------------------------------------------------
 
 @app.get("/splits/{splitId}/days/{dayId}/exercises/{exerciseId}/notes")
 def get_exercise_note(
@@ -832,25 +587,377 @@ def get_exercise_note(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    get_owned_note_exercise(splitId, dayId, exerciseId, db, current_user)
-    note = db.query(models.ExerciseNote).filter(models.ExerciseNote.exercise_id == exerciseId).first()
-    return {"content": note.content if note else ""}
+    """Return an exercise's notes ("" if none saved yet)."""
+    # One query checks ownership and LEFT JOINs the note.
+    row = (
+        db.query(models.Exercise.id, models.ExerciseNote.content)
+        .outerjoin(models.ExerciseNote, models.ExerciseNote.exercise_id == models.Exercise.id)
+        .filter(*owned_exercise_filter(current_user.id, splitId, dayId, exerciseId, active_only=True))
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Exercise not found")
+    return {"content": row.content or ""}
 
 
 @app.put("/splits/{splitId}/days/{dayId}/exercises/{exerciseId}/notes")
 def save_exercise_note(
     splitId: int, dayId: int, exerciseId: int,
-    update: schemas.ExerciseNoteUpdate,
+    update_data: schemas.ExerciseNoteUpdate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    get_owned_note_exercise(splitId, dayId, exerciseId, db, current_user)
-    note = db.query(models.ExerciseNote).filter(models.ExerciseNote.exercise_id == exerciseId).first()
+    """Create or overwrite an exercise's notes."""
+    # One query checks ownership and loads any existing note.
+    row = (
+        db.query(models.Exercise.id, models.ExerciseNote)
+        .outerjoin(models.ExerciseNote, models.ExerciseNote.exercise_id == models.Exercise.id)
+        .filter(*owned_exercise_filter(current_user.id, splitId, dayId, exerciseId, active_only=True))
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Exercise not found")
+    note = row[1]
     if note is None:
-        note = models.ExerciseNote(exercise_id=exerciseId, content=update.content)
+        note = models.ExerciseNote(exercise_id=exerciseId, content=update_data.content)
         db.add(note)
     else:
-        note.content = update.content
+        note.content = update_data.content
     db.commit()
-    db.refresh(note)
     return {"content": note.content}
+
+
+# ---------------------------------------------------------------------------
+# Workouts and sets
+# ---------------------------------------------------------------------------
+
+@app.post("/workouts")
+def create_workout(
+    workout: schemas.WorkoutCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Start a workout session for a day the user owns. It's timestamped in UTC."""
+    day_id = (
+        db.query(models.SplitDay.id)
+        .join(models.Split, models.SplitDay.split_id == models.Split.id)
+        .filter(
+            models.SplitDay.id == workout.split_day_id,
+            models.Split.user_id == current_user.id
+        )
+        .scalar()
+    )
+
+    if day_id is None:
+        raise HTTPException(status_code=404, detail="Day not found")
+
+    new_workout = models.Workouts(
+        user_id=current_user.id,
+        split_day_id=workout.split_day_id,
+        date=datetime.now(timezone.utc)
+    )
+    db.add(new_workout)
+    db.commit()
+    return new_workout
+
+
+@app.post("/sets")
+def create_set(
+    set_data: schemas.SetCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Record one set in a workout.
+
+    Both the workout and the exercise must belong to the user. The two
+    ownership checks run as two EXISTS subqueries inside one SELECT.
+    """
+    workout_owned = (
+        select(models.Workouts.id)
+        .where(
+            models.Workouts.id == set_data.workout_id,
+            models.Workouts.user_id == current_user.id
+        )
+        .exists()
+    )
+    exercise_owned = (
+        select(models.Exercise.id)
+        .join(models.SplitDay, models.SplitDay.id == models.Exercise.split_day_id)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
+        .where(
+            models.Exercise.id == set_data.exercise_id,
+            models.Split.user_id == current_user.id
+        )
+        .exists()
+    )
+    has_workout, has_exercise = db.execute(select(workout_owned, exercise_owned)).one()
+
+    if not has_workout:
+        raise HTTPException(status_code=404, detail="Workout not found")
+    if not has_exercise:
+        raise HTTPException(status_code=404, detail="Exercise not found")
+
+    new_set = models.Sets(
+        exercise_id=set_data.exercise_id,
+        workout_id=set_data.workout_id,
+        set_number=set_data.set_number,
+        weight=set_data.weight,
+        reps=set_data.reps
+    )
+    db.add(new_set)
+    db.commit()
+    return new_set
+
+
+@app.get("/splits/{splitId}/days/{dayId}/previous-workout")
+def get_previous_workout(
+    splitId: int,
+    dayId: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Return the most recent workout for a day plus the latest value of every set.
+
+    "Latest value" is per (exercise, set number), so a set the most recent
+    session skipped still shows what was lifted the last time it was done.
+    """
+    # Query 1: ownership check and the newest workout. The day LEFT JOINs the
+    # user's workouts for it, newest first. No row means the day isn't the
+    # user's. A row whose workout is None means the user hasn't logged it yet.
+    row = (
+        db.query(models.SplitDay.id, models.Workouts)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
+        .outerjoin(
+            models.Workouts,
+            and_(
+                models.Workouts.split_day_id == models.SplitDay.id,
+                models.Workouts.user_id == current_user.id
+            )
+        )
+        .filter(
+            models.SplitDay.id == dayId,
+            models.SplitDay.split_id == splitId,
+            models.Split.user_id == current_user.id
+        )
+        .order_by(models.Workouts.date.desc(), models.Workouts.id.desc())
+        .first()
+    )
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="Split or day not found")
+
+    previous_workout = row[1]
+    if previous_workout is None:
+        return {"previous_workout": None, "sets": []}
+
+    # Query 2: the newest set per (exercise, set number). ROW_NUMBER() numbers
+    # each group's sets from newest (1) to oldest, and only rank 1 is kept. The
+    # database does the de-duplication, so only one row per set comes back
+    # instead of every set from every past session.
+    ranked = (
+        select(
+            models.Sets.id.label("set_id"),
+            func.row_number().over(
+                partition_by=(models.Sets.exercise_id, models.Sets.set_number),
+                order_by=(models.Workouts.date.desc(), models.Workouts.id.desc(), models.Sets.id.desc())
+            ).label("recency")
+        )
+        .join(models.Workouts, models.Sets.workout_id == models.Workouts.id)
+        .where(
+            models.Workouts.user_id == current_user.id,
+            models.Workouts.split_day_id == dayId
+        )
+        .subquery()
+    )
+    latest_sets = (
+        db.query(models.Sets)
+        .join(ranked, ranked.c.set_id == models.Sets.id)
+        .filter(ranked.c.recency == 1)
+        .order_by(models.Sets.exercise_id, models.Sets.set_number)
+        .all()
+    )
+
+    return {
+        "previous_workout": previous_workout,
+        "sets": latest_sets
+    }
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+@app.get("/stats")
+def get_stats(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Lifetime totals: workouts, sets, and volume (weight x reps).
+
+    All three numbers come from one aggregate query, so the individual set
+    rows never leave the database.
+    """
+    total_workouts, total_sets, total_volume = (
+        db.query(
+            func.count(func.distinct(models.Workouts.id)),
+            func.count(models.Sets.id),
+            func.coalesce(func.sum(models.Sets.weight * models.Sets.reps), 0)
+        )
+        # LEFT JOIN so workouts with no sets still count toward total_workouts.
+        .select_from(models.Workouts)
+        .outerjoin(models.Sets, models.Sets.workout_id == models.Workouts.id)
+        .filter(models.Workouts.user_id == current_user.id)
+        .one()
+    )
+
+    return {
+        "total_workouts": total_workouts,
+        "total_sets": total_sets,
+        "total_volume": total_volume
+    }
+
+
+@app.get("/recent/workouts")
+def get_recent_workouts(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """The user's five most recent workouts, each with its exercises and sets.
+
+    A subquery picks the five newest workouts. The outer query LEFT JOINs each
+    one to its day, sets, and exercises, so everything arrives in one round
+    trip. The old version ran 2 queries per workout plus 1 per set.
+    """
+    recent = (
+        select(models.Workouts.id, models.Workouts.date, models.Workouts.split_day_id)
+        .where(models.Workouts.user_id == current_user.id)
+        .order_by(models.Workouts.date.desc(), models.Workouts.id.desc())
+        .limit(5)
+        .subquery()
+    )
+    rows = (
+        db.query(
+            recent.c.id.label("workout_id"),
+            recent.c.date,
+            models.SplitDay.name.label("day_name"),
+            models.Sets.exercise_id,
+            models.Exercise.name.label("exercise_name"),
+            models.Sets.set_number,
+            models.Sets.weight,
+            models.Sets.reps
+        )
+        .select_from(recent)
+        .outerjoin(models.SplitDay, models.SplitDay.id == recent.c.split_day_id)
+        .outerjoin(models.Sets, models.Sets.workout_id == recent.c.id)
+        .outerjoin(models.Exercise, models.Exercise.id == models.Sets.exercise_id)
+        .order_by(
+            recent.c.date.desc(), recent.c.id.desc(),
+            models.Sets.exercise_id, models.Sets.set_number
+        )
+        .all()
+    )
+
+    # The rows are flat (one per set). Group them into workout -> exercises -> sets.
+    # Python dicts keep insertion order, so the SQL ordering carries through.
+    workouts = {}
+    for row in rows:
+        workout = workouts.get(row.workout_id)
+        if workout is None:
+            workout = workouts[row.workout_id] = {
+                "id": row.workout_id,
+                "date": row.date,
+                "day_name": row.day_name or "Deleted training day",
+                "exercises": {}
+            }
+        # A workout with no sets comes back as a single row with NULL set columns.
+        if row.exercise_id is None:
+            continue
+        exercise = workout["exercises"].setdefault(row.exercise_id, {
+            "exercise_id": row.exercise_id,
+            "name": row.exercise_name or "Deleted exercise",
+            "sets": []
+        })
+        exercise["sets"].append({
+            "set_number": row.set_number,
+            "weight": row.weight,
+            "reps": row.reps
+        })
+
+    for workout in workouts.values():
+        workout["exercises"] = list(workout["exercises"].values())
+    return list(workouts.values())
+
+
+@app.get("/stats/volume-trends")
+def get_volume_trends(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """Every recorded set for the user, grouped for the progress chart.
+
+    Returns:
+      days      - training days that have at least one logged set
+      exercises - active exercises that have at least one logged set
+      sessions  - one entry per workout with total volume, per-exercise
+                  volume, and per-exercise set lists
+    """
+    # One joined query that selects only the columns it uses, instead of five
+    # full ORM objects per set.
+    rows = (
+        db.query(
+            models.Workouts.id.label("workout_id"),
+            models.Workouts.date,
+            models.Sets.id.label("set_id"),
+            models.Sets.set_number,
+            models.Sets.weight,
+            models.Sets.reps,
+            models.Exercise.id.label("exercise_id"),
+            models.Exercise.name.label("exercise_name"),
+            models.Exercise.is_active,
+            models.SplitDay.id.label("day_id"),
+            models.SplitDay.name.label("day_name"),
+            models.Split.name.label("split_name")
+        )
+        .join(models.Sets, models.Sets.workout_id == models.Workouts.id)
+        .join(models.Exercise, models.Exercise.id == models.Sets.exercise_id)
+        .join(models.SplitDay, models.SplitDay.id == models.Workouts.split_day_id)
+        .join(models.Split, models.Split.id == models.SplitDay.split_id)
+        .filter(models.Workouts.user_id == current_user.id, models.Split.user_id == current_user.id)
+        # Exercise/set tiebreakers keep the output stable. Without them Postgres
+        # may return a workout's sets in any order, which would change which
+        # exercise the chart picker selects by default.
+        .order_by(
+            models.Workouts.date.asc(), models.Workouts.id.asc(),
+            models.Sets.exercise_id, models.Sets.set_number
+        )
+        .all()
+    )
+    days = {}
+    exercises = {}
+    sessions = {}
+    for row in rows:
+        days[row.day_id] = {"id": row.day_id, "name": row.day_name, "split_name": row.split_name}
+        # Deactivated exercises stay out of the picker, but their sets still
+        # count toward the session's total volume below.
+        if row.is_active:
+            exercises[row.exercise_id] = {"id": row.exercise_id, "name": row.exercise_name, "day_id": row.day_id}
+        if row.workout_id not in sessions:
+            # SQLite returns naive datetimes. They're stored as UTC, so label them.
+            date = row.date
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            sessions[row.workout_id] = {
+                "id": row.workout_id, "date": date.isoformat(), "day_id": row.day_id,
+                "volume": 0, "exercise_volumes": {}, "exercise_sets": {}
+            }
+        session = sessions[row.workout_id]
+        volume = row.weight * row.reps
+        session["volume"] += volume
+        # String keys: JSON object keys are always strings anyway.
+        key = str(row.exercise_id)
+        session["exercise_volumes"][key] = session["exercise_volumes"].get(key, 0) + volume
+        session["exercise_sets"].setdefault(key, []).append({
+            "id": row.set_id, "set_number": row.set_number,
+            "weight": row.weight, "reps": row.reps
+        })
+    return {"days": list(days.values()), "exercises": list(exercises.values()), "sessions": list(sessions.values())}

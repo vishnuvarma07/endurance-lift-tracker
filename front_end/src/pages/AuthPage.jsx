@@ -3,11 +3,13 @@ import { useNavigate } from "react-router-dom";
 
 const API_URL = import.meta.env.VITE_API_URL;
 
+// Login page. On success it stores the JWT in localStorage and goes to /splits.
 function AuthPage() {
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");
 
     const [isSigningIn, setIsSigningIn] = useState(false);
+    // Ref guard so a double-click can't fire two login requests.
     const signingInRef = useRef(false);
     const navigate = useNavigate();
 
@@ -18,6 +20,7 @@ function AuthPage() {
         signingInRef.current = true;
         setIsSigningIn(true);
         try {
+            // /login uses FastAPI's OAuth2 form, so send form-encoded data rather than JSON.
             const formData = new URLSearchParams();
             formData.append("username", username);
             formData.append("password", password);

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 const API_URL = import.meta.env.VITE_API_URL;
 
+// Collapsible notes box for one exercise. It loads saved notes on mount and saves on submit.
+// `savedContent` tracks what's on the server, which is how unsaved changes are detected.
 export default function ExerciseNotes({ splitId, dayId, exercise }) {
     const [content, setContent] = useState("");
     const [savedContent, setSavedContent] = useState("");
@@ -13,6 +15,8 @@ export default function ExerciseNotes({ splitId, dayId, exercise }) {
     const savingRef = useRef(false);
     const endpoint = `${API_URL}/splits/${splitId}/days/${dayId}/exercises/${exercise.id}/notes`;
 
+    // Fetch notes on mount and whenever Retry is clicked (`retry` changes). The
+    // AbortController cancels a pending request when the component unmounts.
     useEffect(() => {
         const controller = new AbortController();
         const load = async () => {
@@ -37,6 +41,7 @@ export default function ExerciseNotes({ splitId, dayId, exercise }) {
         return () => controller.abort();
     }, [endpoint, retry]);
 
+    // Save the textarea contents. On failure the edits stay in place so the user can retry.
     const save = async event => {
         event.preventDefault();
         if (savingRef.current || !loaded) return;

@@ -9,6 +9,8 @@ import StatisticsPage from "./pages/StatisticsPage";
 import RegistrationPage from "./pages/RegistrationPage";
 
 
+// Top-level router. Every page except login and registration is wrapped in
+// ProtectedRoute, which sends signed-out visitors back to the login page.
 function App() {
   return (
     <BrowserRouter>

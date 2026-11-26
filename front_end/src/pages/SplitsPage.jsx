@@ -7,11 +7,13 @@ import Navbar from "../components/Navbar"
 
 const API_URL = import.meta.env.VITE_API_URL;
 
+// Home page after login: lists the user's splits and lets them create a new one.
 function SplitsPage() {
     const [splits, setSplits] = useState([]);
     const [newSplitName, setNewSplitName] = useState("");
     const navigate = useNavigate();
 
+    // Load the user's splits once on mount.
     useEffect(() => {
         const getSplits = async () => {
             const token = localStorage.getItem("token");
@@ -34,6 +36,7 @@ function SplitsPage() {
         getSplits();
     }, []);
 
+    // Create a split and add it to the end of the list.
     const handleAddSplit = async (e) => {
         e.preventDefault();
 

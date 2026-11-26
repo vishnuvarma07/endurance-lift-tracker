@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 
 const API_URL = import.meta.env.VITE_API_URL;
 
+// Sign-up page. After the account is created, the user goes back to the login page.
 function RegistrationPage() {
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");

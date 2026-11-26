@@ -4,6 +4,7 @@ import Navbar from "../components/Navbar";
 
 const API_URL = import.meta.env.VITE_API_URL
 
+// Progress page: the 1RM trend chart plus the five most recent workouts.
 function StatisticsPage(){
     const [trendData, setTrendData] = useState(null);
 
@@ -13,9 +14,13 @@ function StatisticsPage(){
     const [trendError, setTrendError] = useState("");
     const [reload, setReload] = useState(0);
 
+    // Fetch both sections in parallel. Bumping `reload` (the Try again buttons)
+    // re-runs this effect, and unmounting aborts any requests still in flight.
     useEffect(() => {
         const controller = new AbortController();
         const headers = { Authorization: `Bearer ${localStorage.getItem("token")}` };
+        // Small fetch wrapper: GET `path` and report the outcome through the callbacks,
+        // ignoring results that arrive after an abort.
         const load = async (path, onSuccess, onError, onComplete = () => {}) => {
             try {
                 const response = await fetch(`${API_URL}${path}`, { headers, signal: controller.signal });
@@ -44,6 +49,7 @@ function StatisticsPage(){
           recentWorkouts.length === 0 ? <div className="empty-state"><h3>Your history starts with your next session.</h3><p>Finish a workout to see your exercises and sets here.</p></div> :
           <div className="recent-workout-list">{recentWorkouts.map((workout, index) => {
             const exercises = workout.exercises || [];
+            // Totals are computed on the client from the nested sets in the response.
             const sets = exercises.flatMap(exercise => exercise.sets);
             const volume = sets.reduce((total, set) => total + Number(set.weight) * Number(set.reps), 0);
             // Workout timestamps are stored in UTC; SQLite may omit the timezone suffix.

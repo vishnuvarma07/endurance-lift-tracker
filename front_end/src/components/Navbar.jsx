@@ -1,5 +1,7 @@
 import { NavLink, useNavigate } from "react-router-dom";
 import "./Navbar.css";
+// Top navigation bar. `showBack` hides the Back button on top-level pages.
+// Signing out just deletes the stored token and returns to the login page.
 export default function Navbar({ showBack = true }) {
   const navigate = useNavigate();
   return <nav className="navbar" aria-label="Main navigation">

@@ -2,18 +2,25 @@ import { useEffect, useRef, useState } from "react";
 
 const API_URL = import.meta.env.VITE_API_URL;
 
+/**
+ * Modal for editing every exercise on a day at once: names, planned sets, and order.
+ * Changes are made on a local copy (`draft`) and only sent to the API on Save.
+ */
 export default function ExerciseSettings({ exercises, splitId, dayId, onSaved, onClose }) {
     const dialog = useRef(null);
     const savingRef = useRef(false);
     const [draft, setDraft] = useState(() => exercises.map(exercise => ({ ...exercise })));
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState("");
+    // Open as a native modal <dialog> on mount and close it on unmount.
     useEffect(() => {
         const element = dialog.current;
         element.showModal();
         return () => element.close();
     }, []);
+    // Update one field of one exercise in the local draft.
     const change = (id, field, value) => setDraft(previous => previous.map(exercise => exercise.id === id ? { ...exercise, [field]: value } : exercise));
+    // Swap an exercise with its neighbor (direction -1 = up, +1 = down).
     const move = (index, direction) => setDraft(previous => {
         const next = [...previous];
         const destination = index + direction;
@@ -21,6 +28,7 @@ export default function ExerciseSettings({ exercises, splitId, dayId, onSaved, o
         [next[index], next[destination]] = [next[destination], next[index]];
         return next;
     });
+    // Validate locally, then PUT the whole list. Array order becomes exercise_order on the server.
     const save = async event => {
         event.preventDefault();
         if (savingRef.current) return;

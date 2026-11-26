@@ -8,6 +8,7 @@ import "./SplitDaysPage.css"
 const API_URL = import.meta.env.VITE_API_URL;
 
 
+// Shows the training days in one split and lets the user add new days.
 function SplitDaysPage() {
     const { splitId } = useParams();
 
@@ -15,6 +16,7 @@ function SplitDaysPage() {
     const [days, setDays] = useState([]);
     const [newDayName, setNewDayName] = useState("");
 
+    // Load the days, then the split itself (for its name in the header).
     useEffect(() => {
         const getDays = async () => {
             const token = localStorage.getItem("token");
@@ -58,6 +60,7 @@ function SplitDaysPage() {
         getDays();
     }, [splitId]);
 
+    // Create a day; the server puts it at the end of the split.
     const handleAddDay = async (e) => {
         e.preventDefault();
 

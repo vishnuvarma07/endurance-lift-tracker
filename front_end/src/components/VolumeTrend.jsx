@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from "react";
 
 import { selectExerciseHistory, estimateOneRepMax, selectExerciseMaxPoints } from "../volumeTrends";
 
+// Progress chart plus set history for one exercise, drawn as a hand-built SVG line chart.
+
 const formatDate = date => new Date(date).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 
+// `data` is the /stats/volume-trends response: { days, exercises, sessions }.
 export default function VolumeTrend({ data }) {
     const chartRef = useRef(null);
     const [chartWidth, setChartWidth] = useState(740);
@@ -11,9 +14,11 @@ export default function VolumeTrend({ data }) {
     const [visibleWorkouts, setVisibleWorkouts] = useState(20);
     const [selectedDay, setSelectedDay] = useState("");
     const [selectedExercise, setSelectedExercise] = useState("");
+    // Fall back to the first day/exercise when nothing is selected or the selection no longer exists.
     const dayId = data.days.some(day => String(day.id) === selectedDay) ? selectedDay : String(data.days[0]?.id ?? "");
     const exercises = data.exercises.filter(exercise => String(exercise.day_id) === dayId);
     const exerciseId = exercises.some(exercise => String(exercise.id) === selectedExercise) ? selectedExercise : String(exercises[0]?.id ?? "");
+    // History is newest first; reverse it so the chart runs left to right in time.
     const history = selectExerciseHistory(data.sessions, dayId, exerciseId, period);
     const points = selectExerciseMaxPoints([...history].reverse(), dayId, exerciseId);
     const metric = "Estimated 1RM";
@@ -21,11 +26,15 @@ export default function VolumeTrend({ data }) {
     const pointDescription = point => `${formatDate(point.date)} · Set ${point.setNumber} (${point.weight} lb × ${point.reps})`;
     const [selectedPoint, setSelectedPoint] = useState(null);
     const active = points.find(point => String(point.id) === selectedPoint) ?? points.at(-1);
+    // The y-axis leaves 10% headroom above the best value, and the x-axis is
+    // scaled by real time between sessions rather than evenly spaced.
     const max = Math.max(1, ...points.map(point => point.volume)) * 1.1;
     const times = points.map(point => new Date(point.date).getTime());
     const start = times[0] ?? 0;
     const range = (times.at(-1) ?? 0) - start;
     const hasPoints = points.length > 0;
+    // Watch the chart container's width so the SVG can re-layout for phones.
+    // Re-run when the chart appears or disappears (hasPoints).
     useEffect(() => {
         const element = chartRef.current;
         if (!element) return;
@@ -35,6 +44,8 @@ export default function VolumeTrend({ data }) {
         observer.observe(element);
         return () => observer.disconnect();
     }, [hasPoints]);
+    // Layout constants: narrower margins and compact labels on small screens.
+    // x()/y() map a point index or value to SVG pixel coordinates.
     const compact = chartWidth < 500;
     const left = compact ? 52 : 80;
     const right = chartWidth - (compact ? 12 : 40);

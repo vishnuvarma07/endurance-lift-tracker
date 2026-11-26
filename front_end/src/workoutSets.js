@@ -1,4 +1,6 @@
 // Only visible, fully entered sets belong to the session being saved.
+// Returns [{ exercise_id, set_number, weight, reps }] ready to POST to /sets.
+// Skips sets beyond the exercise's current set count, blank fields, and invalid numbers.
 export function collectCompletedSets(exercises, setData, setCounts) {
     return exercises.flatMap(exercise => {
         const count = setCounts[exercise.id] ?? exercise.target_sets;

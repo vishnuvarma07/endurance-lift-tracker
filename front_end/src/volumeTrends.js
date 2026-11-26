@@ -1,3 +1,10 @@
+// Pure helpers that turn the /stats/volume-trends response into chart and history data.
+// Kept free of React so they can be unit tested (see tests/volumeTrends.test.js).
+
+/**
+ * Chart points of total volume per session for one training day. When exerciseId
+ * is given, only that exercise's volume is used and sessions without it are skipped.
+ */
 export function selectVolumePoints(sessions, dayId, exerciseId) {
     return sessions.filter(session => String(session.day_id) === String(dayId) &&
         (!exerciseId || Object.hasOwn(session.exercise_volumes, String(exerciseId))))
@@ -7,11 +14,16 @@ export function selectVolumePoints(sessions, dayId, exerciseId) {
 
 
 // Brzycki estimate; an actual single rep uses the lifted weight directly.
+// Returns null for invalid input or 37+ reps, where the formula divides by zero or goes negative.
 export function estimateOneRepMax(weight, reps) {
     if (!Number.isFinite(weight) || weight < 0 || !Number.isInteger(reps) || reps < 1 || reps >= 37) return null;
     return reps === 1 ? weight : weight * 36 / (37 - reps);
 }
 
+/**
+ * One chart point per session: the set with the highest estimated 1RM for the
+ * given exercise. Sessions with no usable sets for that exercise are left out.
+ */
 export function selectExerciseMaxPoints(sessions, dayId, exerciseId) {
     return sessions.filter(session => String(session.day_id) === String(dayId))
         .flatMap(session => {
@@ -30,8 +42,15 @@ export function selectExerciseMaxPoints(sessions, dayId, exerciseId) {
         });
 }
 
+/**
+ * Sessions for one exercise within a time window, newest first, each with its
+ * sets sorted by set number. `period` is "month", "year", or "all". `now` is
+ * injectable for tests.
+ */
 export function selectExerciseHistory(sessions, dayId, exerciseId, period = "all", now = new Date()) {
     const cutoff = new Date(now);
+    // Step back one calendar month or year. Clamp the day so that, for example,
+    // Mar 31 becomes Feb 28/29 instead of rolling over into March.
     if (period === "month") {
         const day = cutoff.getDate();
         cutoff.setDate(1);

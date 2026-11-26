@@ -8,15 +8,21 @@ import Navbar from "../components/Navbar"
 import { collectCompletedSets } from "../workoutSets";
 import "./DayPage.css"
 const API_URL = import.meta.env.VITE_API_URL;
+// Route wrapper for the workout page. `key` makes React remount WorkoutDay (and
+// reload its draft) when the user, split, or day changes, so drafts never leak
+// between days.
 function DayPage() {
     const { splitId, dayId } = useParams();
     const draftKey = workoutDraftKey(localStorage.getItem("token") || "", splitId, dayId);
     return <WorkoutDay key={`${draftKey}:${splitId}:${dayId}`} splitId={splitId} dayId={dayId} draftKey={draftKey} />;
 }
 
+// The live workout screen: log weight/reps per set, see last time's numbers,
+// manage exercises, and save the session.
 function WorkoutDay({ splitId, dayId, draftKey }) {
     const { draft, updateDraft, storageError } = useWorkoutDraft(draftKey);
     const { setData, setCounts, newExerciseName, targetSets } = draft;
+    // Setters for the draft fields. Each call also saves the draft to localStorage.
     const setSetData = value => updateDraft("setData", value);
     const setSetCounts = value => updateDraft("setCounts", value);
     const setNewExerciseName = value => updateDraft("newExerciseName", value);
@@ -27,9 +33,12 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
     const [previousSets, setPreviousSets] = useState([]);
     const [isFinishing, setIsFinishing] = useState(false);
     const [isAddingExercise, setIsAddingExercise] = useState(false);
+    // Refs guard against double submits; the matching state values drive the button labels.
     const finishingRef = useRef(false);
     const addingExerciseRef = useRef(false);
     const scrollContainerRef = useRef(null);
+    // On load: fetch the day and its exercises, then the previous workout's sets
+    // (shown as "Previous: weight x reps" next to each input).
     useEffect(() => {
         const getPageData = async () => {
             const token = localStorage.getItem("token");
@@ -71,6 +80,7 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
         };
         getPageData();
     }, [splitId, dayId]);
+    // Add a new exercise to the day and reset the form.
     const handleAddExercise = async (e) => {
         e.preventDefault();
         if (addingExerciseRef.current) return;
@@ -113,6 +123,7 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
             setIsAddingExercise(false);
         }
     };
+    // Store one typed weight or reps value at setData[exerciseId][setNumber][field].
     const handleSetChange = (
         exerciseId,
         setNumber,
@@ -130,6 +141,7 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
             }
         }));
     };
+    // Soft-delete an exercise on the server and drop it from the list.
     const handleDeleteExercise = async (exerciseId) => {
         const token = localStorage.getItem("token");
         const response = await fetch(
@@ -150,6 +162,8 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
             exercises.filter((exercise) => exercise.id !== exerciseId)
         );
     };
+    // Save the session: create a workout, then POST each completed set to it in order.
+    // Afterwards, merge the saved sets into "previous" values and clear the draft.
     const handleFinishWorkout = async () => {
         if (finishingRef.current) return;
         const completedSets = collectCompletedSets(exercises, setData, setCounts);
@@ -199,6 +213,7 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
                 }
                 savedSets.push(await response.json());
             }
+            // Newly saved sets replace older values for the same exercise and set number.
             setPreviousSets(previous => {
                 const updated = new Map(previous.map(set => [`${set.exercise_id}:${set.set_number}`, set]));
                 savedSets.forEach(set => updated.set(`${set.exercise_id}:${set.set_number}`, set));
@@ -246,6 +261,7 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
                                 {exercise.exercise_order}. {exercise.name}
                             </h3>
                         </div>
+                        {/* One input row per set. The count is the user's adjusted value, or the planned target_sets. */}
                         {Array.from({ length: setCounts[exercise.id] ?? exercise.target_sets }).map((_, index) => {
                             const setNumber = index + 1;
                             const previousSet = previousSets.find(
