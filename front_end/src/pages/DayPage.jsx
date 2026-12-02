@@ -252,11 +252,11 @@ function WorkoutDay({ splitId, dayId, draftKey }) {
             </div></div>
             {storageError && <p role="alert" className="card-rename-error">{storageError}</p>}
             <div className="exercise-scroll-container" ref={scrollContainerRef}>
-                {exercises.map((exercise) => (
+                {exercises.map((exercise, position) => (
                     <div className="exercise-card"key={exercise.id}>
                         <div>
                             <h3>
-                                {exercise.exercise_order}. {exercise.name}
+                                {position + 1}. {exercise.name}
                             </h3>
                         </div>
                         {/* One input row per set. The count is the user's adjusted value, or the planned target_sets. */}

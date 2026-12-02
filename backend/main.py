@@ -433,11 +433,14 @@ def create_exercise(
     current_user=Depends(get_current_user)
 ):
     """Add an exercise to the end of a day's list."""
-    # One query checks ownership and finds the highest exercise_order so far.
-    # Inactive exercises count too, so positions are never reused.
+    # One query checks ownership and finds the highest active exercise_order.
+    # Deleted exercises are ignored so the numbering stays 1..n with no gaps.
     max_order = (
         select(func.coalesce(func.max(models.Exercise.exercise_order), 0))
-        .where(models.Exercise.split_day_id == models.SplitDay.id)
+        .where(
+            models.Exercise.split_day_id == models.SplitDay.id,
+            models.Exercise.is_active.is_(True)
+        )
         .scalar_subquery()
     )
     row = (
@@ -488,16 +491,23 @@ def delete_exercise(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    """Soft-delete an exercise (sets is_active to False) so its history stays intact."""
-    result = db.execute(
-        update(models.Exercise)
-        .where(*owned_exercise_filter(current_user.id, splitId, dayId, exerciseId, active_only=False))
-        .values(is_active=False)
-        # Nothing in this session has the exercise loaded, so skip syncing it.
-        .execution_options(synchronize_session=False)
-    )
-    if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Exercise not found")
+    """Soft-delete an exercise (sets is_active to False) so its history stays intact.
+
+    The active exercises after it move up one place, so the order has no gaps.
+    """
+    exercise = get_owned_exercise(splitId, dayId, exerciseId, db, current_user, active_only=False)
+    if exercise.is_active:
+        exercise.is_active = False
+        db.execute(
+            update(models.Exercise)
+            .where(
+                models.Exercise.split_day_id == exercise.split_day_id,
+                models.Exercise.is_active.is_(True),
+                models.Exercise.exercise_order > exercise.exercise_order
+            )
+            .values(exercise_order=models.Exercise.exercise_order - 1)
+            .execution_options(synchronize_session=False)
+        )
     db.commit()
     return {"message": "Exercise removed successfully"}
 
