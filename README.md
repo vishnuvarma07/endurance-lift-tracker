@@ -28,11 +28,12 @@ Endurance is a full-stack workout tracking application that allows users to crea
 - JWT authentication
 
 ### Database
-- PostgreSQL
+- PostgreSQL (hosted on Neon)
 
 ### Deployment
 - Vercel — Frontend
-- Microsoft Azure — Backend
+- Render — Backend
+- Neon — Database
 
 ## Project Structure
 
